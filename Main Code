@@ -1,0 +1,202 @@
+# snake_buttons_rebind_score_landscape.py
+from machine import Pin, SPI
+import time, random
+
+# -------- ST7789 driver --------
+class ST7789:
+    def __init__(self, spi, width, height, reset, dc, cs, bl=None):
+        self.spi = spi
+        self.width = width
+        self.height = height
+        self.reset = reset
+        self.dc = dc
+        self.cs = cs
+        self.bl = bl
+        self.reset.init(Pin.OUT, value=1)
+        self.dc.init(Pin.OUT, value=0)
+        self.cs.init(Pin.OUT, value=1)
+        if self.bl: self.bl.init(Pin.OUT, value=1)
+        self.reset_display()
+        self.init_display()
+
+    def reset_display(self):
+        self.reset.value(0); time.sleep_ms(50)
+        self.reset.value(1); time.sleep_ms(50)
+
+    def write_cmd(self, cmd):
+        self.dc.value(0); self.cs.value(0)
+        self.spi.write(bytearray([cmd])); self.cs.value(1)
+
+    def write_data(self, data):
+        self.dc.value(1); self.cs.value(0)
+        if isinstance(data, int): self.spi.write(bytearray([data]))
+        else: self.spi.write(bytearray(data))
+        self.cs.value(1)
+
+    def init_display(self):
+        self.write_cmd(0x36)
+        self.write_data(0x60)  # <-- Rotate screen to landscape
+        self.write_cmd(0x3A); self.write_data(0x05)
+        self.write_cmd(0x21); self.write_cmd(0x11)
+        time.sleep_ms(120); self.write_cmd(0x29)
+
+    def color565(self, r, g, b):
+        return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+
+    def fill_rect_block(self, x, y, w, h, color):
+        hi = (color >> 8) & 0xFF; lo = color & 0xFF
+        for i in range(h):
+            self.write_cmd(0x2A)
+            self.write_data([(x>>8)&0xFF, x&0xFF, ((x+w-1)>>8)&0xFF, (x+w-1)&0xFF])
+            self.write_cmd(0x2B)
+            self.write_data([((y+i)>>8)&0xFF, (y+i)&0xFF, ((y+i)>>8)&0xFF, (y+i)&0xFF])
+            self.write_cmd(0x2C)
+            self.dc.value(1); self.cs.value(0)
+            self.spi.write(bytearray([hi, lo]*w))
+            self.cs.value(1)
+
+    def draw_text(self, x, y, text, color):
+        # Very simple 8x8 text drawing (for score)
+        for i, ch in enumerate(text):
+            cx = x + i*8
+            for row in range(8):
+                bits = FONT.get(ord(ch), [0]*8)[row]
+                for col in range(8):
+                    if bits & (1 << (7-col)):
+                        self.fill_rect_block(cx+col, y+row, 1, 1, color)
+
+# 8x8 font (minimal: numbers + SCORE letters)
+FONT = {
+    ord('0'):[0x3C,0x66,0x6E,0x76,0x66,0x66,0x3C,0x00],
+    ord('1'):[0x18,0x38,0x18,0x18,0x18,0x18,0x3C,0x00],
+    ord('2'):[0x3C,0x66,0x06,0x1C,0x30,0x66,0x7E,0x00],
+    ord('3'):[0x3C,0x66,0x06,0x1C,0x06,0x66,0x3C,0x00],
+    ord('4'):[0x0C,0x1C,0x3C,0x6C,0x7E,0x0C,0x1E,0x00],
+    ord('5'):[0x7E,0x60,0x7C,0x06,0x06,0x66,0x3C,0x00],
+    ord('6'):[0x1C,0x30,0x60,0x7C,0x66,0x66,0x3C,0x00],
+    ord('7'):[0x7E,0x66,0x06,0x0C,0x18,0x18,0x18,0x00],
+    ord('8'):[0x3C,0x66,0x66,0x3C,0x66,0x66,0x3C,0x00],
+    ord('9'):[0x3C,0x66,0x66,0x3E,0x06,0x0C,0x38,0x00],
+    ord('S'):[0x3E,0x60,0x3C,0x06,0x06,0x66,0x3C,0x00],
+    ord('C'):[0x3C,0x66,0x60,0x60,0x60,0x66,0x3C,0x00],
+    ord('O'):[0x3C,0x66,0x66,0x66,0x66,0x66,0x3C,0x00],
+    ord('R'):[0x7C,0x66,0x66,0x7C,0x6C,0x66,0x66,0x00],
+    ord('E'):[0x7E,0x60,0x7C,0x60,0x60,0x60,0x7E,0x00],
+}
+
+# -------- Hardware setup --------
+spi = SPI(1, baudrate=40000000, polarity=1, phase=1, sck=Pin(10), mosi=Pin(11))
+disp = ST7789(spi, 240, 240, reset=Pin(12), dc=Pin(8), cs=Pin(9), bl=Pin(13))
+
+# Colors
+BG_COLOR    = disp.color565(0, 0, 0)
+SNAKE_COLOR = disp.color565(0, 255, 0)
+FOOD_COLOR  = disp.color565(255, 0, 0)
+TEXT_COLOR  = disp.color565(255, 255, 255)
+
+# Fill screen black
+for y in range(0, 240, 10):
+    for x in range(0, 240, 10):
+        disp.fill_rect_block(x, y, 10, 10, BG_COLOR)
+
+# -------- Buttons (active low) --------
+btn_up    = Pin(15, Pin.IN, Pin.PULL_UP)  # A
+btn_down  = Pin(21, Pin.IN, Pin.PULL_UP)  # Y
+btn_left  = Pin(17, Pin.IN, Pin.PULL_UP)  # X
+btn_right = Pin(19, Pin.IN, Pin.PULL_UP)  # B
+
+# Simple debounce wrapper
+class Button:
+    def __init__(self, pin):
+        self.pin = pin
+        self.last = 1
+        self.last_time = time.ticks_ms()
+
+    def pressed(self):
+        now = time.ticks_ms()
+        val = self.pin.value()
+        if val == 0 and self.last == 1 and time.ticks_diff(now, self.last_time) > 150:
+            self.last_time = now
+            self.last = val
+            return True
+        self.last = val
+        return False
+
+btnUp = Button(btn_up)
+btnDown = Button(btn_down)
+btnLeft = Button(btn_left)
+btnRight = Button(btn_right)
+
+# -------- Game setup --------
+WIDTH, HEIGHT = 240, 240
+BLOCK = 10
+snake = [(120,120),(110,120),(100,120)]
+direction = (BLOCK,0)
+food = (random.randrange(0, WIDTH//BLOCK)*BLOCK,
+        random.randrange(0, HEIGHT//BLOCK)*BLOCK)
+score = 0
+
+def draw_block(x,y,c): disp.fill_rect_block(x,y,BLOCK,BLOCK,c)
+
+def update_dir():
+    global direction
+    if btnUp.pressed() and direction != (0,BLOCK):    direction=(0,-BLOCK)
+    if btnDown.pressed() and direction != (0,-BLOCK): direction=(0,BLOCK)
+    if btnLeft.pressed() and direction != (BLOCK,0):  direction=(-BLOCK,0)
+    if btnRight.pressed() and direction != (-BLOCK,0):direction=(BLOCK,0)
+
+def spawn_food():
+    while True:
+        f=(random.randrange(0,WIDTH//BLOCK)*BLOCK,
+           random.randrange(0,HEIGHT//BLOCK)*BLOCK)
+        if f not in snake: return f
+
+def move_snake():
+    global food, score
+    head = snake[0]
+    new_head = (head[0]+direction[0], head[1]+direction[1])
+    snake.insert(0,new_head)
+
+    if new_head == food:
+        score += 1
+        update_score()
+        food = spawn_food()
+        draw_block(food[0], food[1], FOOD_COLOR)
+    else:
+        tail = snake.pop()
+        draw_block(tail[0], tail[1], BG_COLOR)
+
+def collision():
+    x,y = snake[0]
+    if x<0 or x>=WIDTH or y<0 or y>=HEIGHT: return True
+    if snake[0] in snake[1:]: return True
+    return False
+
+def render():
+    draw_block(snake[0][0], snake[0][1], SNAKE_COLOR)
+
+def update_score():
+    # clear old score area
+    disp.fill_rect_block(5, 5, 100, 10, BG_COLOR)
+    disp.draw_text(5, 5, f"SCORE:{score}", TEXT_COLOR)
+
+# -------- Main loop --------
+draw_block(food[0], food[1], FOOD_COLOR)
+update_score()
+
+while True:
+    update_dir()
+    move_snake()
+    if collision():
+        for x,y in snake: draw_block(x,y,BG_COLOR)
+        draw_block(food[0],food[1],BG_COLOR)
+        snake = [(120,120),(110,120),(100,120)]
+        direction = (BLOCK,0)
+        food = spawn_food()
+        score = 0
+        update_score()
+        draw_block(food[0], food[1], FOOD_COLOR)
+    render()
+    time.sleep(0.12)
+
+
